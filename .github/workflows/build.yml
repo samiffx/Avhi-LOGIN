@@ -8,17 +8,21 @@ on:
 jobs:
   build:
     runs-on: macos-latest
-    env:
-      THEOS: ${{ runner.temp }}/theos
-      THEOS_MAKE_FILES: ${{ runner.temp }}/theos/makefiles
     steps:
       - uses: actions/checkout@v4
       - name: Setup Theos
         run: |
-          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          THEOS_DIR="$RUNNER_TEMP/theos"
+          git clone --recursive https://github.com/theos/theos.git "$THEOS_DIR"
+          echo "THEOS=$THEOS_DIR" >> "$GITHUB_ENV"
+          echo "THEOS_MAKE_FILES=$THEOS_DIR/makefiles" >> "$GITHUB_ENV"
       - name: Build Tweak
         working-directory: tweak
-        env:
-          THEOS: ${{ runner.temp }}/theos
-          THEOS_MAKE_FILES: ${{ runner.temp }}/theos/makefiles
         run: make package FINALPACKAGE=1
+      - name: Upload Package
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: avhi-package
+          path: tweak/packages/*
+          if-no-files-found: ignore
