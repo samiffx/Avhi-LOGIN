@@ -12,6 +12,7 @@ static NSString *const kAVHILabelAccount = @"duration_label";
 + (NSString *)get:(NSString *)account;
 + (void)set:(NSString *)value forAccount:(NSString *)account;
 + (void)remove:(NSString *)account;
++ (void)clearLicenseCache;
 @end
 
 @implementation AVHIKeychain
@@ -46,6 +47,12 @@ static NSString *const kAVHILabelAccount = @"duration_label";
 + (void)remove:(NSString *)account {
     SecItemDelete((__bridge CFDictionaryRef)[self queryForAccount:account]);
 }
+
++ (void)clearLicenseCache {
+    [self remove:kAVHIKeyAccount];
+    [self remove:kAVHIExpAccount];
+    [self remove:kAVHILabelAccount];
+}
 @end
 
 static NSString *AVHIDeviceID(void) {
@@ -55,21 +62,6 @@ static NSString *AVHIDeviceID(void) {
     NSString *dev = idfv.length ? idfv : [[NSUUID UUID] UUIDString];
     [AVHIKeychain set:dev forAccount:kAVHIDevAccount];
     return dev;
-}
-
-static BOOL AVHIHasValidLocalCache(void) {
-    NSString *key = [AVHIKeychain get:kAVHIKeyAccount];
-    NSString *exp = [AVHIKeychain get:kAVHIExpAccount];
-    if (!key.length || !exp.length) return NO;
-
-    NSISO8601DateFormatter *fmt = [[NSISO8601DateFormatter alloc] init];
-    fmt.formatOptions = NSISO8601DateFormatWithInternetDateTime |
-                        NSISO8601DateFormatWithFractionalSeconds;
-    NSDate *expDate = [fmt dateFromString:exp];
-    if (!expDate) {
-        expDate = [[[NSISO8601DateFormatter alloc] init] dateFromString:exp];
-    }
-    return expDate && ([expDate timeIntervalSinceNow] > 0);
 }
 
 static UIImage *AVHILoadLogoImage(void) {
@@ -87,6 +79,7 @@ static UIImage *AVHILoadLogoImage(void) {
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIButton *verifyButton;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
+@property (nonatomic, copy) NSString *initialStatusMessage;
 @end
 
 @implementation AVHILoginController
@@ -196,6 +189,9 @@ static UIImage *AVHILoadLogoImage(void) {
     self.statusLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
     self.statusLabel.textAlignment = NSTextAlignmentCenter;
     self.statusLabel.numberOfLines = 2;
+    if (self.initialStatusMessage.length) {
+        self.statusLabel.text = self.initialStatusMessage;
+    }
     [card addSubview:self.statusLabel];
 
     [NSLayoutConstraint activateConstraints:@[
@@ -250,6 +246,7 @@ static UIImage *AVHILoadLogoImage(void) {
     }
 
     self.verifyButton.enabled = NO;
+    self.statusLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.7];
     self.statusLabel.text = @"Checking license...";
     [self.spinner startAnimating];
 
@@ -279,6 +276,7 @@ static UIImage *AVHILoadLogoImage(void) {
                     strongSelf.statusLabel.text = @"AVHI unlocked.";
                     if (strongSelf.onSuccess) strongSelf.onSuccess(json ?: @{});
                 } else {
+                    [AVHIKeychain clearLicenseCache];
                     NSString *msg = [json[@"message"] isKindOfClass:NSString.class] ? json[@"message"] : (error.localizedDescription ?: @"Verification failed.");
                     strongSelf.statusLabel.textColor = [UIColor colorWithRed:0.98 green:0.64 blue:0.64 alpha:1.0];
                     strongSelf.statusLabel.text = msg;
@@ -299,59 +297,106 @@ static UIWindow *AVHIActiveWindow(void) {
     return nil;
 }
 
+static BOOL gAVHIUnlocked = NO;
+
 static void AVHIActivateFeatures(NSDictionary *payload) {
+    if (gAVHIUnlocked) return;
+    gAVHIUnlocked = YES;
     // Move your old Yumi Fov feature hooks/menu setup into this block.
     (void)payload;
 }
 
-static void AVHIPresentLoginIfNeeded(void) {
-    static BOOL alertShown = NO;
-    static BOOL presented = NO;
-    if (presented) return;
+static void AVHIDeactivateFeatures(void) {
+    gAVHIUnlocked = NO;
+    // Optional: hide/disable your menu or hooks here if your tweak supports runtime lock.
+}
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIWindow *win = AVHIActiveWindow();
-        UIViewController *top = win.rootViewController;
-        while (top.presentedViewController) top = top.presentedViewController;
-        if (!win || !top) return;
+static void AVHIShowLoginControllerWithMessage(NSString *message) {
+    UIWindow *w = AVHIActiveWindow();
+    UIViewController *t = w.rootViewController;
+    while (t.presentedViewController) t = t.presentedViewController;
+    if (!w || !t) return;
 
-        BOOL hasCache = AVHIHasValidLocalCache();
-
-        if (!alertShown) {
-            alertShown = YES;
-            NSString *msg = hasCache
-                ? @"AVHI.dylib লোড হয়েছে!\n(আগের Keychain ক্যাশ পাওয়া গেছে, তাই লগইন স্কিপ হচ্ছিল)"
-                : @"AVHI.dylib লোড হয়েছে!\n(কোনো ক্যাশ নেই, এখন লগইন স্ক্রিন আসবে)";
-
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"AVHI Test"
-                                                                           message:msg
-                                                                    preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-                if (hasCache) {
-                    presented = YES;
-                    AVHIActivateFeatures(@{@"cached": @YES});
-                } else {
-                    presented = YES;
-                    AVHILoginController *vc = [[AVHILoginController alloc] init];
-                    vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
-                    vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
-
-                    __weak AVHILoginController *weakVC = vc;
-                    vc.onSuccess = ^(NSDictionary *payload) {
-                        AVHIActivateFeatures(payload);
-                        __strong AVHILoginController *strongVC = weakVC;
-                        if (strongVC) {
-                            [strongVC dismissViewControllerAnimated:YES completion:nil];
-                        }
-                    };
-
-                    UIViewController *currentTop = AVHIActiveWindow().rootViewController;
-                    while (currentTop.presentedViewController) currentTop = currentTop.presentedViewController;
-                    [currentTop presentViewController:vc animated:YES completion:nil];
-                }
-            }]];
-            [top presentViewController:alert animated:YES completion:nil];
+    if ([t isKindOfClass:AVHILoginController.class]) {
+        AVHILoginController *existing = (AVHILoginController *)t;
+        if (message.length) {
+            existing.statusLabel.textColor = [UIColor colorWithRed:0.98 green:0.64 blue:0.64 alpha:1.0];
+            existing.statusLabel.text = message;
         }
+        return;
+    }
+
+    AVHILoginController *vc = [[AVHILoginController alloc] init];
+    vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    vc.initialStatusMessage = message;
+
+    __weak AVHILoginController *weakVC = vc;
+    vc.onSuccess = ^(NSDictionary *payload) {
+        AVHIActivateFeatures(payload);
+        __strong AVHILoginController *strongVC = weakVC;
+        if (strongVC) {
+            [strongVC dismissViewControllerAnimated:YES completion:nil];
+        }
+    };
+
+    [t presentViewController:vc animated:YES completion:nil];
+}
+
+static void AVHIVerifySavedKeyOnServer(void (^completion)(BOOL valid, NSString *message, NSDictionary *json)) {
+    NSString *savedKey = [AVHIKeychain get:kAVHIKeyAccount];
+    if (!savedKey.length) {
+        completion(NO, @"No saved license key.", nil);
+        return;
+    }
+
+    NSDictionary *body = @{@"key": savedKey, @"device_id": AVHIDeviceID()};
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kAVHIEndpoint]];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 12.0;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSDictionary *json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+                if (!error && [json[@"valid"] boolValue]) {
+                    if ([json[@"expires_at"] isKindOfClass:NSString.class]) [AVHIKeychain set:json[@"expires_at"] forAccount:kAVHIExpAccount];
+                    if ([json[@"duration_label"] isKindOfClass:NSString.class]) [AVHIKeychain set:json[@"duration_label"] forAccount:kAVHILabelAccount];
+                    completion(YES, nil, json ?: @{});
+                } else {
+                    if (!error) {
+                        // Server explicitly rejected/removed the key -> wipe local cache so login is required.
+                        [AVHIKeychain clearLicenseCache];
+                    }
+                    NSString *msg = [json[@"message"] isKindOfClass:NSString.class] ? json[@"message"] : (error.localizedDescription ?: @"Key revoked or invalid.");
+                    completion(NO, msg, json);
+                }
+            });
+        }] resume];
+}
+
+static void AVHIPresentLoginIfNeeded(void) {
+    static BOOL checking = NO;
+    if (checking) return;
+
+    UIWindow *win = AVHIActiveWindow();
+    UIViewController *top = win.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    if (!win || !top) return;
+
+    checking = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        AVHIVerifySavedKeyOnServer(^(BOOL valid, NSString *message, NSDictionary *json) {
+            checking = NO;
+            if (valid) {
+                AVHIActivateFeatures(json);
+            } else {
+                AVHIDeactivateFeatures();
+                AVHIShowLoginControllerWithMessage(message);
+            }
+        });
     });
 }
 
