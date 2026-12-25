@@ -21,10 +21,22 @@ jobs:
       - name: Build Tweak
         working-directory: tweak
         run: make package FINALPACKAGE=1 -j$(sysctl -n hw.ncpu)
-      - name: Upload Package
+      - name: Collect Dylib
+        working-directory: tweak
+        run: |
+          mkdir -p dist
+          if [ -f ".theos/obj/AVHI.dylib" ]; then
+            cp ".theos/obj/AVHI.dylib" dist/
+          elif [ -f "_/Library/MobileSubstrate/DynamicLibraries/AVHI.dylib" ]; then
+            cp "_/Library/MobileSubstrate/DynamicLibraries/AVHI.dylib" dist/
+          fi
+          ls -la dist/
+      - name: Upload Dylib
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: avhi-package
-          path: tweak/packages/*
+          name: avhi-dylib
+          path: |
+            tweak/dist/AVHI.dylib
+            tweak/packages/*
           if-no-files-found: ignore
