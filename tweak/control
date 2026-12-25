@@ -1,8 +1,8 @@
-Package: com.samiffz.yumifov
-Name: YumiFov
-Version: 1.0
-Architecture: iphoneos-arm
-Description: Yumi Fov license gate
-Maintainer: samiffz
-Author: samiffz
+Package: com.avhi.tweak
+Name: AVHI
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: AVHI license-gated iOS tweak
+Maintainer: AVHI
+Author: AVHI
 Section: Tweaks
