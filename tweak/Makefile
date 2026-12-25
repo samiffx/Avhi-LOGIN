@@ -1,9 +1,10 @@
-TARGET = iphone:clang:latest:15.0
-ARCHS = arm64 arm64e
+TARGET := iphone:clang:latest:15.0
+INSTALL_TARGET_PROCESSES = SpringBoard
+
 include $(THEOS)/makefiles/common.mk
 
-TWEAK_NAME = YumiFov
-YumiFov_FILES = Tweak.xm
-YumiFov_CFLAGS = -fobjc-arc
-YumiFov_FRAMEWORKS = UIKit Security
-include $(THEOS_MAKE_PATH)/tweak.mk
+TWEAK_NAME = AVHI
+AVHI_FILES = Tweak.xm
+AVHI_FRAMEWORKS = UIKit Security Foundation
+
+include $(THEOS_MAKE_FILES)/tweak.mk
