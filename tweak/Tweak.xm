@@ -367,7 +367,6 @@ static void AVHIVerifySavedKeyOnServer(void (^completion)(BOOL valid, NSString *
                     completion(YES, nil, json ?: @{});
                 } else {
                     if (!error) {
-                        // Server explicitly rejected/removed the key -> wipe local cache so login is required.
                         [AVHIKeychain clearLicenseCache];
                     }
                     NSString *msg = [json[@"message"] isKindOfClass:NSString.class] ? json[@"message"] : (error.localizedDescription ?: @"Key revoked or invalid.");
@@ -379,24 +378,39 @@ static void AVHIVerifySavedKeyOnServer(void (^completion)(BOOL valid, NSString *
 
 static void AVHIPresentLoginIfNeeded(void) {
     static BOOL checking = NO;
+    static NSInteger retries = 0;
     if (checking) return;
 
     UIWindow *win = AVHIActiveWindow();
     UIViewController *top = win.rootViewController;
     while (top.presentedViewController) top = top.presentedViewController;
-    if (!win || !top) return;
+
+    if (!win || !top) {
+        if (retries < 25) {
+            retries++;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                AVHIPresentLoginIfNeeded();
+            });
+        }
+        return;
+    }
+    retries = 0;
+
+    NSString *savedKey = [AVHIKeychain get:kAVHIKeyAccount];
+    if (!savedKey.length) {
+        AVHIShowLoginControllerWithMessage(@"No saved license key.");
+        return;
+    }
 
     checking = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        AVHIVerifySavedKeyOnServer(^(BOOL valid, NSString *message, NSDictionary *json) {
-            checking = NO;
-            if (valid) {
-                AVHIActivateFeatures(json);
-            } else {
-                AVHIDeactivateFeatures();
-                AVHIShowLoginControllerWithMessage(message);
-            }
-        });
+    AVHIVerifySavedKeyOnServer(^(BOOL valid, NSString *message, NSDictionary *json) {
+        checking = NO;
+        if (valid) {
+            AVHIActivateFeatures(json);
+        } else {
+            AVHIDeactivateFeatures();
+            AVHIShowLoginControllerWithMessage(message);
+        }
     });
 }
 
