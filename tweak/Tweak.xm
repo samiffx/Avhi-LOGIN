@@ -1,623 +1,337 @@
 #import <UIKit/UIKit.h>
-#import <QuartzCore/QuartzCore.h>
-#import <objc/runtime.h>
-#import "LogoBase64.h"
+#import <Security/Security.h>
 
-#define API_BASE @"https://yumi-keys.sksami8080.workers.dev"
-#define K_KEY    @"yumi_key"
-#define K_EXP    @"yumi_exp"
-#define K_HWID   @"yumi_hwid_v2"
+static NSString *const kAVHIEndpoint     = @"https://avhi.sksami8080.workers.dev/api/verify";
+static NSString *const kAVHIService      = @"com.avhi.keypanel";
+static NSString *const kAVHIKeyAccount   = @"saved_license_key";
+static NSString *const kAVHIDevAccount   = @"device_id";
+static NSString *const kAVHIExpAccount   = @"expires_at";
+static NSString *const kAVHILabelAccount = @"duration_label";
 
-static UIWindow *gGate = nil;
-static UIWindow *gApp  = nil;
-static NSTimer  *gTick = nil;
-static BOOL gBusy = NO;
-static BOOL gBootScheduled = NO;
-
-#pragma mark - device id
-
-static NSString *hwid(void) {
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    NSString *saved = [d stringForKey:K_HWID];
-    if (saved.length > 0) return saved;
-
-    NSString *vendor = UIDevice.currentDevice.identifierForVendor.UUIDString;
-    NSString *generated = vendor.length > 0 ? vendor : NSUUID.UUID.UUIDString;
-    [d setObject:generated forKey:K_HWID];
-    [d synchronize];
-    return generated;
-}
-
-#pragma mark - network
-
-static void callAPI(NSString *path, NSDictionary *body, void (^done)(NSDictionary *j, NSString *netErr)) {
-    NSString *fullURL = [API_BASE stringByAppendingString:path];
-    NSURL *url = [NSURL URLWithString:fullURL];
-    if (!url) {
-        dispatch_async(dispatch_get_main_queue(), ^{ done(nil, @"Invalid API URL."); });
-        return;
-    }
-
-    NSError *jsonErr = nil;
-    NSData *payload = [NSJSONSerialization dataWithJSONObject:body ?: @{} options:0 error:&jsonErr];
-    if (jsonErr || !payload) {
-        dispatch_async(dispatch_get_main_queue(), ^{ done(nil, @"Request error."); });
-        return;
-    }
-
-    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:url];
-    r.HTTPMethod = @"POST";
-    r.timeoutInterval = 15;
-    [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    r.HTTPBody = payload;
-
-    [[NSURLSession.sharedSession dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *rp, NSError *e) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (e) { done(nil, @"Connection failed."); return; }
-            if (!d || d.length == 0) { done(nil, @"Empty server response."); return; }
-            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-            if (![j isKindOfClass:NSDictionary.class]) { done(nil, @"Server error."); return; }
-            done(j, nil);
-        });
-    }] resume];
-}
-
-#pragma mark - gate
-
-static void hideGate(void);
-static void stopTick(void);
-
-@interface YumiGate : UIViewController <UITextFieldDelegate, UIGestureRecognizerDelegate>
-@property (nonatomic, copy) NSString *prefill;
-@property (nonatomic, copy) NSString *message;
+@interface AVHIKeychain : NSObject
++ (NSString *)get:(NSString *)account;
++ (void)set:(NSString *)value forAccount:(NSString *)account;
++ (void)remove:(NSString *)account;
 @end
 
-@implementation YumiGate {
-    UIView *_logoCard; UIImageView *_logo; UILabel *_title, *_sub, *_byline, *_keyLabel, *_err;
-    UIView *_fieldBox; UITextField *_field; UIButton *_paste, *_auth; UIView *_card;
-    CAGradientLayer *_grad;
-    UIView *_particleHost;
-    BOOL _particlesBuilt;
-    CGFloat _kbHeight;
-    NSTimeInterval _kbDuration;
-    UIViewAnimationCurve _kbCurve;
-    BOOL _hasAppeared;
+@implementation AVHIKeychain
++ (NSMutableDictionary *)queryForAccount:(NSString *)account {
+    return [@{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: kAVHIService,
+        (__bridge id)kSecAttrAccount: account,
+    } mutableCopy];
 }
+
++ (NSString *)get:(NSString *)account {
+    NSMutableDictionary *q = [self queryForAccount:account];
+    q[(__bridge id)kSecReturnData] = @YES;
+    q[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+    CFTypeRef outData = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &outData) == errSecSuccess && outData) {
+        NSData *data = (__bridge_transfer NSData *)outData;
+        return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    }
+    return nil;
+}
+
++ (void)set:(NSString *)value forAccount:(NSString *)account {
+    [self remove:account];
+    if (!value.length) return;
+    NSMutableDictionary *q = [self queryForAccount:account];
+    q[(__bridge id)kSecValueData] = [value dataUsingEncoding:NSUTF8StringEncoding];
+    SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+}
+
++ (void)remove:(NSString *)account {
+    SecItemDelete((__bridge CFDictionaryRef)[self queryForAccount:account]);
+}
+@end
+
+static NSString *AVHIDeviceID(void) {
+    NSString *saved = [AVHIKeychain get:kAVHIDevAccount];
+    if (saved.length > 0) return saved;
+    NSString *idfv = [UIDevice currentDevice].identifierForVendor.UUIDString;
+    NSString *dev = idfv.length ? idfv : [[NSUUID UUID] UUIDString];
+    [AVHIKeychain set:dev forAccount:kAVHIDevAccount];
+    return dev;
+}
+
+static BOOL AVHIHasValidLocalCache(void) {
+    NSString *key = [AVHIKeychain get:kAVHIKeyAccount];
+    NSString *exp = [AVHIKeychain get:kAVHIExpAccount];
+    if (!key.length || !exp.length) return NO;
+
+    NSISO8601DateFormatter *fmt = [[NSISO8601DateFormatter alloc] init];
+    fmt.formatOptions = NSISO8601DateFormatterWithInternetDateTime |
+                        NSISO8601DateFormatterWithFractionalSeconds;
+    NSDate *expDate = [fmt dateFromString:exp];
+    if (!expDate) {
+        expDate = [[[NSISO8601DateFormatter alloc] init] dateFromString:exp];
+    }
+    return expDate && ([expDate timeIntervalSinceNow] > 0);
+}
+
+static UIImage *AVHILoadLogoImage(void) {
+    NSString *bundlePath = [[NSBundle mainBundle] pathForResource:@"AVHI" ofType:@"bundle"];
+    if (bundlePath.length) {
+        UIImage *img = [UIImage imageWithContentsOfFile:[bundlePath stringByAppendingPathComponent:@"logo.png"]];
+        if (img) return img;
+    }
+    return [UIImage imageNamed:@"logo.png"];
+}
+
+@interface AVHILoginController : UIViewController <UITextFieldDelegate>
+@property (nonatomic, copy) void (^onSuccess)(NSDictionary *payload);
+@property (nonatomic, strong) UITextField *keyField;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UIButton *verifyButton;
+@property (nonatomic, strong) UIActivityIndicatorView *spinner;
+@end
+
+@implementation AVHILoginController
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = UIColor.whiteColor;
-    _kbHeight = 0;
-    _kbDuration = 0.25;
-    _kbCurve = UIViewAnimationCurveEaseInOut;
+    self.view.backgroundColor = [UIColor colorWithRed:0.024 green:0.031 blue:0.059 alpha:0.96];
 
-    _grad = [CAGradientLayer layer];
-    _grad.colors = @[(id)[UIColor colorWithRed:.968 green:.948 blue:1.0 alpha:1.0].CGColor,
-                     (id)[UIColor colorWithRed:.895 green:.835 blue:.972 alpha:1.0].CGColor];
-    _grad.startPoint = CGPointMake(0, 0);
-    _grad.endPoint = CGPointMake(1, 1);
-    [self.view.layer addSublayer:_grad];
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = [UIColor colorWithRed:0.055 green:0.071 blue:0.122 alpha:1.0];
+    card.layer.cornerRadius = 22;
+    card.layer.borderWidth = 1;
+    card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.10].CGColor;
+    [self.view addSubview:card];
 
-    _particleHost = [UIView new];
-    _particleHost.userInteractionEnabled = NO;
-    _particleHost.backgroundColor = UIColor.clearColor;
-    [self.view addSubview:_particleHost];
+    UIImage *logoImg = AVHILoadLogoImage();
+    UIView *logoContainer = [[UIView alloc] init];
+    logoContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    logoContainer.backgroundColor = [UIColor colorWithRed:0.388 green:0.400 blue:0.945 alpha:1.0];
+    logoContainer.layer.cornerRadius = 16;
+    logoContainer.clipsToBounds = YES;
+    [card addSubview:logoContainer];
 
-    _logoCard = [UIView new];
-    _logoCard.backgroundColor = [UIColor colorWithRed:.04 green:.02 blue:.09 alpha:1];
-    _logoCard.layer.cornerRadius = 22;
-    _logoCard.layer.shadowColor = UIColor.blackColor.CGColor;
-    _logoCard.layer.shadowOpacity = .18;
-    _logoCard.layer.shadowRadius = 18;
-    _logoCard.layer.shadowOffset = CGSizeMake(0, 8);
-    _logoCard.clipsToBounds = NO;
-    [self.view addSubview:_logoCard];
-
-    _logo = [UIImageView new];
-    _logo.contentMode = UIViewContentModeScaleAspectFit;
-    _logo.layer.cornerRadius = 22;
-    _logo.clipsToBounds = YES;
-    if ([kLogoB64 isKindOfClass:NSString.class] && kLogoB64.length > 0) {
-        NSData *d = [[NSData alloc] initWithBase64EncodedString:kLogoB64
-                                                      options:NSDataBase64DecodingIgnoreUnknownCharacters];
-        if (d.length > 0) {
-            _logo.image = [UIImage imageWithData:d];
-        }
+    if (logoImg) {
+        UIImageView *iv = [[UIImageView alloc] initWithImage:logoImg];
+        iv.translatesAutoresizingMaskIntoConstraints = NO;
+        iv.contentMode = UIViewContentModeScaleAspectFill;
+        [logoContainer addSubview:iv];
+        [NSLayoutConstraint activateConstraints:@[
+            [iv.topAnchor constraintEqualToAnchor:logoContainer.topAnchor],
+            [iv.bottomAnchor constraintEqualToAnchor:logoContainer.bottomAnchor],
+            [iv.leadingAnchor constraintEqualToAnchor:logoContainer.leadingAnchor],
+            [iv.trailingAnchor constraintEqualToAnchor:logoContainer.trailingAnchor],
+        ]];
+    } else {
+        UILabel *abbr = [[UILabel alloc] init];
+        abbr.translatesAutoresizingMaskIntoConstraints = NO;
+        abbr.text = @"AV";
+        abbr.textColor = UIColor.whiteColor;
+        abbr.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBlack];
+        [logoContainer addSubview:abbr];
+        [NSLayoutConstraint activateConstraints:@[
+            [abbr.centerXAnchor constraintEqualToAnchor:logoContainer.centerXAnchor],
+            [abbr.centerYAnchor constraintEqualToAnchor:logoContainer.centerYAnchor],
+        ]];
     }
-    [_logoCard addSubview:_logo];
 
-    _title = [UILabel new];
-    _title.text = @"Yumi Fov";
-    _title.font = [UIFont systemFontOfSize:36 weight:UIFontWeightBold];
-    _title.textColor = [UIColor colorWithRed:.11 green:.07 blue:.19 alpha:1];
-    _title.textAlignment = NSTextAlignmentCenter;
-    [self.view addSubview:_title];
+    UILabel *title = [[UILabel alloc] init];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    title.text = @"AVHI";
+    title.textColor = UIColor.whiteColor;
+    title.font = [UIFont systemFontOfSize:24 weight:UIFontWeightBold];
+    title.textAlignment = NSTextAlignmentCenter;
+    [card addSubview:title];
 
-    _sub = [UILabel new];
-    _sub.text = @"Enter your license key to activate this device.";
-    _sub.font = [UIFont systemFontOfSize:15 weight:UIFontWeightRegular];
-    _sub.textColor = [UIColor colorWithRed:.42 green:.37 blue:.50 alpha:1];
-    _sub.textAlignment = NSTextAlignmentCenter;
-    _sub.numberOfLines = 2;
-    [self.view addSubview:_sub];
+    UILabel *subtitle = [[UILabel alloc] init];
+    subtitle.translatesAutoresizingMaskIntoConstraints = NO;
+    subtitle.text = @"Enter your AVHI license key";
+    subtitle.textColor = [UIColor colorWithWhite:1.0 alpha:0.58];
+    subtitle.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    subtitle.textAlignment = NSTextAlignmentCenter;
+    [card addSubview:subtitle];
 
-    _byline = [UILabel new];
-    _byline.text = @"made by @samiffz";
-    _byline.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    _byline.textColor = [UIColor colorWithRed:.48 green:.25 blue:.75 alpha:1];
-    _byline.textAlignment = NSTextAlignmentCenter;
-    [self.view addSubview:_byline];
+    self.keyField = [[UITextField alloc] init];
+    self.keyField.translatesAutoresizingMaskIntoConstraints = NO;
+    self.keyField.backgroundColor = [UIColor colorWithRed:0.031 green:0.043 blue:0.078 alpha:1.0];
+    self.keyField.textColor = UIColor.whiteColor;
+    self.keyField.tintColor = [UIColor colorWithRed:0.388 green:0.400 blue:0.945 alpha:1.0];
+    self.keyField.font = [UIFont monospacedSystemFontOfSize:14 weight:UIFontWeightSemibold];
+    self.keyField.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+    self.keyField.autocorrectionType = UITextAutocapitalizationTypeNo;
+    self.keyField.returnKeyType = UIReturnKeyDone;
+    self.keyField.delegate = self;
+    self.keyField.layer.cornerRadius = 12;
+    self.keyField.layer.borderWidth = 1;
+    self.keyField.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
+    self.keyField.attributedPlaceholder = [[NSAttributedString alloc]
+        initWithString:@"AVHI-XXXX-XXXXX-XXX"
+            attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.35]}];
+    UIView *pad = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 14, 1)];
+    self.keyField.leftView = pad;
+    self.keyField.leftViewMode = UITextFieldViewModeAlways;
+    NSString *savedKey = [AVHIKeychain get:kAVHIKeyAccount];
+    if (savedKey.length) self.keyField.text = savedKey;
+    [card addSubview:self.keyField];
 
-    _card = [UIView new];
-    _card.backgroundColor = UIColor.whiteColor;
-    _card.layer.cornerRadius = 26;
-    _card.layer.shadowColor = UIColor.blackColor.CGColor;
-    _card.layer.shadowOpacity = .10;
-    _card.layer.shadowRadius = 22;
-    _card.layer.shadowOffset = CGSizeMake(0, 10);
-    [self.view addSubview:_card];
+    self.verifyButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.verifyButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.verifyButton setTitle:@"Verify License" forState:UIControlStateNormal];
+    [self.verifyButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    self.verifyButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+    self.verifyButton.backgroundColor = [UIColor colorWithRed:0.388 green:0.400 blue:0.945 alpha:1.0];
+    self.verifyButton.layer.cornerRadius = 12;
+    [self.verifyButton addTarget:self action:@selector(verifyTapped) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:self.verifyButton];
 
-    _keyLabel = [UILabel new];
-    NSMutableAttributedString *at = [[NSMutableAttributedString alloc] initWithString:@"LICENSE KEY"];
-    [at addAttribute:NSKernAttributeName value:@1.3 range:NSMakeRange(0, at.length)];
-    _keyLabel.attributedText = at;
-    _keyLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
-    _keyLabel.textColor = [UIColor colorWithRed:.54 green:.51 blue:.58 alpha:1];
-    [_card addSubview:_keyLabel];
+    self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    self.spinner.translatesAutoresizingMaskIntoConstraints = NO;
+    self.spinner.color = UIColor.whiteColor;
+    self.spinner.hidesWhenStopped = YES;
+    [card addSubview:self.spinner];
 
-    _fieldBox = [UIView new];
-    _fieldBox.layer.cornerRadius = 14;
-    _fieldBox.layer.borderWidth = 1.2;
-    _fieldBox.layer.borderColor = [UIColor colorWithRed:.89 green:.86 blue:.94 alpha:1].CGColor;
-    [_card addSubview:_fieldBox];
+    self.statusLabel = [[UILabel alloc] init];
+    self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.statusLabel.textColor = [UIColor colorWithRed:0.98 green:0.64 blue:0.64 alpha:1.0];
+    self.statusLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+    self.statusLabel.textAlignment = NSTextAlignmentCenter;
+    self.statusLabel.numberOfLines = 2;
+    [card addSubview:self.statusLabel];
 
-    _field = [UITextField new];
-    _field.placeholder = @"YUMI-XXXXXX-XXXXXX";
-    _field.font = [UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightRegular];
-    _field.textColor = [UIColor colorWithRed:.16 green:.12 blue:.24 alpha:1];
-    _field.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
-    _field.autocorrectionType = UITextAutocorrectionTypeNo;
-    _field.spellCheckingType = UITextSpellCheckingTypeNo;
-    _field.returnKeyType = UIReturnKeyGo;
-    _field.delegate = self;
-    _field.text = _prefill;
-    [_field addTarget:self action:@selector(textDidChange:) forControlEvents:UIControlEventEditingChanged];
-    [_fieldBox addSubview:_field];
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        [card.widthAnchor constraintEqualToConstant:340],
 
-    _paste = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_paste setTitle:@"Paste" forState:UIControlStateNormal];
-    _paste.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    [_paste setTitleColor:[UIColor colorWithRed:.48 green:.25 blue:.75 alpha:1] forState:UIControlStateNormal];
-    [_paste addTarget:self action:@selector(paste) forControlEvents:UIControlEventTouchUpInside];
-    [_fieldBox addSubview:_paste];
+        [logoContainer.topAnchor constraintEqualToAnchor:card.topAnchor constant:24],
+        [logoContainer.centerXAnchor constraintEqualToAnchor:card.centerXAnchor],
+        [logoContainer.widthAnchor constraintEqualToConstant:62],
+        [logoContainer.heightAnchor constraintEqualToConstant:62],
 
-    _err = [UILabel new];
-    _err.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
-    _err.textColor = [UIColor colorWithRed:.80 green:.18 blue:.24 alpha:1];
-    _err.textAlignment = NSTextAlignmentCenter;
-    _err.numberOfLines = 2;
-    _err.text = _message;
-    _err.alpha = _message.length ? 1 : 0;
-    [_card addSubview:_err];
+        [title.topAnchor constraintEqualToAnchor:logoContainer.bottomAnchor constant:14],
+        [title.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20],
+        [title.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20],
 
-    _auth = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_auth setTitle:@"Authenticate" forState:UIControlStateNormal];
-    _auth.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
-    [_auth setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    _auth.backgroundColor = [UIColor colorWithRed:.48 green:.25 blue:.75 alpha:1];
-    _auth.layer.cornerRadius = 14;
-    [_auth addTarget:self action:@selector(go) forControlEvents:UIControlEventTouchUpInside];
-    [_card addSubview:_auth];
+        [subtitle.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:4],
+        [subtitle.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20],
+        [subtitle.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20],
 
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dismissKeyboard)];
-    tap.delegate = self;
-    tap.cancelsTouchesInView = NO;
-    [self.view addGestureRecognizer:tap];
+        [self.keyField.topAnchor constraintEqualToAnchor:subtitle.bottomAnchor constant:20],
+        [self.keyField.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20],
+        [self.keyField.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20],
+        [self.keyField.heightAnchor constraintEqualToConstant:46],
 
-    [NSNotificationCenter.defaultCenter addObserver:self
-                                             selector:@selector(keyboardWillShow:)
-                                                 name:UIKeyboardWillShowNotification
-                                               object:nil];
-    [NSNotificationCenter.defaultCenter addObserver:self
-                                             selector:@selector(keyboardWillHide:)
-                                                 name:UIKeyboardWillHideNotification
-                                               object:nil];
+        [self.verifyButton.topAnchor constraintEqualToAnchor:self.keyField.bottomAnchor constant:14],
+        [self.verifyButton.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20],
+        [self.verifyButton.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20],
+        [self.verifyButton.heightAnchor constraintEqualToConstant:46],
+
+        [self.spinner.centerYAnchor constraintEqualToAnchor:self.verifyButton.centerYAnchor],
+        [self.spinner.trailingAnchor constraintEqualToAnchor:self.verifyButton.trailingAnchor constant:-14],
+
+        [self.statusLabel.topAnchor constraintEqualToAnchor:self.verifyButton.bottomAnchor constant:12],
+        [self.statusLabel.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20],
+        [self.statusLabel.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20],
+        [self.statusLabel.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-22],
+    ]];
 }
 
-- (void)setupParticlesIfNeeded {
-    if (_particlesBuilt) return;
-    CGFloat W = self.view.bounds.size.width;
-    CGFloat H = self.view.bounds.size.height;
-    if (W <= 0 || H <= 0) return;
-    _particlesBuilt = YES;
-
-    for (int i = 0; i < 14; i++) {
-        CGFloat sz = 8.0 + (CGFloat)arc4random_uniform(9);
-        CGFloat x = 18.0 + (CGFloat)arc4random_uniform((uint32_t)MAX(1, W - 36));
-        CGFloat y = 28.0 + (CGFloat)arc4random_uniform((uint32_t)MAX(1, H - 56));
-
-        CALayer *sq = [CALayer layer];
-        sq.bounds = CGRectMake(0, 0, sz, sz);
-        sq.position = CGPointMake(x, y);
-        sq.cornerRadius = 3.0;
-        sq.backgroundColor = [UIColor colorWithRed:0.60 green:0.40 blue:0.90 alpha:0.22 + (arc4random_uniform(20) / 100.0)].CGColor;
-
-        CGFloat baseAngle = (((CGFloat)arc4random_uniform(90)) - 45.0) * M_PI / 180.0;
-        sq.transform = CATransform3DMakeRotation(baseAngle, 0, 0, 1);
-        [_particleHost.layer addSublayer:sq];
-
-        CFTimeInterval dur = 4.5 + (arc4random_uniform(250) / 100.0);
-        CFTimeInterval offset = -(arc4random_uniform(500) / 100.0);
-        CGFloat dy = -12.0 - (CGFloat)arc4random_uniform(14);
-        CGFloat dx = ((i % 2 == 0) ? 8.0 : -8.0);
-
-        CAKeyframeAnimation *drift = [CAKeyframeAnimation animationWithKeyPath:@"position"];
-        drift.values = @[
-            [NSValue valueWithCGPoint:CGPointMake(x, y)],
-            [NSValue valueWithCGPoint:CGPointMake(x + dx, y + dy * 0.5)],
-            [NSValue valueWithCGPoint:CGPointMake(x, y + dy)],
-            [NSValue valueWithCGPoint:CGPointMake(x, y)]
-        ];
-        drift.duration = dur;
-        drift.repeatCount = HUGE_VALF;
-        drift.timeOffset = offset;
-        drift.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-        drift.removedOnCompletion = NO;
-        [sq addAnimation:drift forKey:@"sqDrift"];
-    }
-}
-
-- (void)viewDidAppear:(BOOL)animated {
-    [super viewDidAppear:animated];
-    if (_hasAppeared) return;
-    _hasAppeared = YES;
-
-    _card.alpha = 0;
-    _card.transform = CGAffineTransformMakeTranslation(0, 14);
-    [UIView animateWithDuration:0.42
-                          delay:0.02
-         usingSpringWithDamping:0.88
-          initialSpringVelocity:0.35
-                        options:UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
-        self->_card.alpha = 1;
-        self->_card.transform = CGAffineTransformIdentity;
-    } completion:nil];
-}
-
-- (void)viewWillDisappear:(BOOL)animated {
-    [super viewWillDisappear:animated];
-    for (CALayer *sub in [_particleHost.layer.sublayers copy]) {
-        [sub removeAllAnimations];
-    }
-}
-
-- (void)dealloc {
-    [NSNotificationCenter.defaultCenter removeObserver:self];
-}
-
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
-    if ([touch.view isDescendantOfView:_fieldBox] || [touch.view isDescendantOfView:_auth]) {
-        return NO;
-    }
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    [self verifyTapped];
     return YES;
 }
 
-- (void)dismissKeyboard {
-    [self.view endEditing:YES];
-}
-
-- (void)keyboardWillShow:(NSNotification *)note {
-    NSDictionary *info = note.userInfo;
-    CGRect endFrame = [info[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-    CGRect converted = [self.view convertRect:endFrame fromView:nil];
-    CGFloat overlap = CGRectGetMaxY(self.view.bounds) - CGRectGetMinY(converted);
-    _kbHeight = MAX(0, overlap);
-    _kbDuration = [info[UIKeyboardAnimationDurationUserInfoKey] doubleValue] ?: 0.25;
-    _kbCurve = (UIViewAnimationCurve)[info[UIKeyboardAnimationCurveUserInfoKey] integerValue];
-
-    [UIView animateWithDuration:_kbDuration
-                          delay:0
-                        options:(UIViewAnimationOptions)(_kbCurve << 16) | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
-        [self layoutGateSubviews];
-    } completion:nil];
-}
-
-- (void)keyboardWillHide:(NSNotification *)note {
-    NSDictionary *info = note.userInfo;
-    _kbHeight = 0;
-    _kbDuration = [info[UIKeyboardAnimationDurationUserInfoKey] doubleValue] ?: 0.25;
-    _kbCurve = (UIViewAnimationCurve)[info[UIKeyboardAnimationCurveUserInfoKey] integerValue];
-
-    [UIView animateWithDuration:_kbDuration
-                          delay:0
-                        options:(UIViewAnimationOptions)(_kbCurve << 16) | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
-        [self layoutGateSubviews];
-    } completion:nil];
-}
-
-- (void)layoutGateSubviews {
-    _grad.frame = self.view.bounds;
-    _particleHost.frame = self.view.bounds;
-    [self setupParticlesIfNeeded];
-
-    CGFloat W = self.view.bounds.size.width;
-    CGFloat H = self.view.bounds.size.height;
-    CGFloat cardH = 216;
-
-    CGFloat top = (_kbHeight > 0) ? MAX(28, H * 0.05) : (H * 0.15);
-    CGFloat headerScale = (_kbHeight > 0) ? 0.85 : 1.0;
-    CGFloat logoSize = 96 * headerScale;
-    CGFloat innerLogo = 76 * headerScale;
-
-    _logoCard.frame = CGRectMake((W - logoSize) / 2, top, logoSize, logoSize);
-    _logoCard.layer.cornerRadius = 22 * headerScale;
-    _logo.frame = CGRectMake((logoSize - innerLogo) / 2, (logoSize - innerLogo) / 2, innerLogo, innerLogo);
-    _logo.layer.cornerRadius = 22 * headerScale;
-
-    _title.frame = CGRectMake(16, CGRectGetMaxY(_logoCard.frame) + (_kbHeight > 0 ? 12 : 24), W - 32, 44);
-    _sub.frame = CGRectMake(32, CGRectGetMaxY(_title.frame) + 4, W - 64, 42);
-    _byline.frame = CGRectMake(16, CGRectGetMaxY(_sub.frame) + (_kbHeight > 0 ? 6 : 12), W - 32, 18);
-
-    CGFloat defaultCardY = CGRectGetMaxY(_byline.frame) + (_kbHeight > 0 ? 12 : 22);
-    CGFloat cardY = defaultCardY;
-    if (_kbHeight > 0) {
-        CGFloat maxAllowedBottom = H - _kbHeight - 14;
-        CGFloat shiftedY = maxAllowedBottom - cardH;
-        CGFloat minHeaderGap = CGRectGetMaxY(_byline.frame) + 10;
-        cardY = MAX(minHeaderGap, MIN(defaultCardY, shiftedY));
-    }
-
-    _card.frame = CGRectMake(22, cardY, W - 44, cardH);
-    CGFloat cw = _card.bounds.size.width;
-    _keyLabel.frame = CGRectMake(20, 22, cw - 40, 15);
-    _fieldBox.frame = CGRectMake(16, 47, cw - 32, 52);
-    _field.frame = CGRectMake(14, 0, cw - 32 - 68, 52);
-    _paste.frame = CGRectMake(cw - 32 - 62, 0, 54, 52);
-    _err.frame = CGRectMake(18, 104, cw - 36, 20);
-    _auth.frame = CGRectMake(16, 132, cw - 32, 52);
-}
-
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    [self layoutGateSubviews];
-}
-
-- (void)textDidChange:(UITextField *)tf {
-    if (_err.alpha > 0 && tf.text.length > 0) {
-        _err.alpha = 0;
-    }
-    _fieldBox.layer.borderColor = (tf.text.length > 0
-        ? [UIColor colorWithRed:.48 green:.25 blue:.75 alpha:.75]
-        : [UIColor colorWithRed:.89 green:.86 blue:.94 alpha:1.0]).CGColor;
-}
-
-- (void)paste {
-    UIImpactFeedbackGenerator *imp = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-    [imp prepare];
-    [imp impactOccurred];
-
-    NSString *s = UIPasteboard.generalPasteboard.string;
-    if (s.length) {
-        _field.text = s;
-        [self textDidChange:_field];
-    }
-}
-
-- (BOOL)textFieldShouldReturn:(UITextField *)tf { [self go]; return YES; }
-
-- (void)fail:(NSString *)m {
-    UINotificationFeedbackGenerator *notif = [UINotificationFeedbackGenerator new];
-    [notif prepare];
-    [notif notificationOccurred:UINotificationFeedbackTypeError];
-
-    gBusy = NO;
-    _auth.enabled = YES;
-    [_auth setTitle:@"Authenticate" forState:UIControlStateNormal];
-    _err.text = m ?: @"Failed.";
-    _err.alpha = 1;
-}
-
-- (void)go {
-    if (gBusy) return;
-
-    UIImpactFeedbackGenerator *imp = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-    [imp prepare];
-    [imp impactOccurred];
-
-    NSString *raw = _field.text ?: @"";
-    NSString *key = [[raw uppercaseString] stringByReplacingOccurrencesOfString:@" " withString:@""];
-    if (key.length < 10) { [self fail:@"Enter a valid key."]; return; }
-
-    gBusy = YES;
-    _auth.enabled = NO;
-    [_auth setTitle:@"Authenticating…" forState:UIControlStateNormal];
-    _err.alpha = 0;
-
-    callAPI(@"/api/activate", @{@"key": key, @"hwid": hwid()}, ^(NSDictionary *j, NSString *e) {
-        if (e) { [self fail:@"Connection failed. Check internet."]; return; }
-        if (![j[@"ok"] boolValue]) { [self fail:j[@"msg"] ?: @"Failed."]; return; }
-
-        UINotificationFeedbackGenerator *notif = [UINotificationFeedbackGenerator new];
-        [notif prepare];
-        [notif notificationOccurred:UINotificationFeedbackTypeSuccess];
-
-        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-        [d setObject:key forKey:K_KEY];
-        [d setDouble:[j[@"expires_at"] doubleValue] forKey:K_EXP];
-        [d synchronize];
-        gBusy = NO;
-        hideGate();
-    });
-}
-@end
-
-#pragma mark - lifecycle
-
-static void checkLicense(BOOL silent);
-
-static void stopTick(void) {
-    if (gTick) {
-        [gTick invalidate];
-        gTick = nil;
-    }
-}
-
-static void startTick(void) {
-    if (gTick) return;
-    NSTimer *t = [NSTimer timerWithTimeInterval:60 repeats:YES block:^(NSTimer *timer) {
-        checkLicense(YES);
-    }];
-    [NSRunLoop.mainRunLoop addTimer:t forMode:NSRunLoopCommonModes];
-    gTick = t;
-}
-
-static UIWindowScene *activeScene(void) {
-    UIWindowScene *fallback = nil;
-    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-        if ([s isKindOfClass:UIWindowScene.class]) {
-            UIWindowScene *ws = (UIWindowScene *)s;
-            if (!fallback) fallback = ws;
-            if (ws.activationState == UISceneActivationStateForegroundActive ||
-                ws.activationState == UISceneActivationStateForegroundInactive) {
-                return ws;
-            }
-        }
-    }
-    return fallback;
-}
-
-static void showGate(NSString *prefill, NSString *msg) {
-    if (gGate) return;
-    UIWindowScene *scene = activeScene();
-    if (!scene) return;
-
-    for (UIWindow *w in scene.windows) {
-        if (w != gGate && !w.isHidden) {
-            gApp = w;
-            break;
-        }
-    }
-
-    YumiGate *vc = [YumiGate new];
-    vc.prefill = prefill;
-    vc.message = msg;
-
-    UIWindow *win = [[UIWindow alloc] initWithWindowScene:scene];
-    win.windowLevel = UIWindowLevelAlert + 1;
-    win.rootViewController = vc;
-    win.hidden = NO;
-    [win makeKeyAndVisible];
-    gGate = win;
-}
-
-static void hideGate(void) {
-    if (!gGate) return;
-    UIWindow *closingWin = gGate;
-    UIWindow *restoreWin = gApp;
-    gGate = nil;
-    gApp = nil;
-
-    [closingWin endEditing:YES];
-    closingWin.hidden = YES;
-    closingWin.rootViewController = nil;
-    if (restoreWin) {
-        [restoreWin makeKeyWindow];
-    }
-    startTick();
-}
-
-static void checkLicense(BOOL silent) {
-    if (gGate) return;
-    if (!activeScene()) return;
-
-    NSString *key = [NSUserDefaults.standardUserDefaults stringForKey:K_KEY];
-    if (!key.length) {
-        if (!silent) showGate(nil, nil);
+- (void)verifyTapped {
+    NSString *rawKey = [[self.keyField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] uppercaseString];
+    if (rawKey.length < 6) {
+        self.statusLabel.text = @"Please enter a valid AVHI license key.";
         return;
     }
 
-    callAPI(@"/api/validate", @{@"key": key, @"hwid": hwid()}, ^(NSDictionary *j, NSString *e) {
-        if (e) {
-            double exp = [NSUserDefaults.standardUserDefaults doubleForKey:K_EXP];
-            if (exp > 0 && exp > NSDate.date.timeIntervalSince1970 * 1000) {
-                startTick();
-                return;
-            }
-            if (!silent) showGate(key, @"Could not reach the server.");
-            return;
-        }
-        if (![j[@"ok"] boolValue]) {
-            if (!silent) showGate(key, j[@"msg"] ?: @"Key invalid.");
-            return;
-        }
-        [NSUserDefaults.standardUserDefaults setDouble:[j[@"expires_at"] doubleValue] forKey:K_EXP];
-        startTick();
-    });
-}
+    self.verifyButton.enabled = NO;
+    self.statusLabel.text = @"Checking license...";
+    [self.spinner startAnimating];
 
-static void triggerFastGateCheck(BOOL silent) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        checkLicense(silent);
-        if (!gGate && !silent) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                checkLicense(NO);
+    NSDictionary *body = @{@"key": rawKey, @"device_id": AVHIDeviceID()};
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kAVHIEndpoint]];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 12.0;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self.spinner stopAnimating];
+                self.verifyButton.enabled = YES;
+
+                NSDictionary *json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+                if (!error && [json[@"valid"] boolValue]) {
+                    [AVHIKeychain set:rawKey forAccount:kAVHIKeyAccount];
+                    if ([json[@"expires_at"] isKindOfClass:NSString.class]) [AVHIKeychain set:json[@"expires_at"] forAccount:kAVHIExpAccount];
+                    if ([json[@"duration_label"] isKindOfClass:NSString.class]) [AVHIKeychain set:json[@"duration_label"] forAccount:kAVHILabelAccount];
+                    self.statusLabel.textColor = [UIColor colorWithRed:0.43 green:0.91 blue:0.72 alpha:1.0];
+                    self.statusLabel.text = @"AVHI unlocked.";
+                    if (self.onSuccess) self.onSuccess(json ?: @{});
+                } else {
+                    NSString *msg = [json[@"message"] isKindOfClass:NSString.class] ? json[@"message"] : (error.localizedDescription ?: @"Verification failed.");
+                    self.statusLabel.textColor = [UIColor colorWithRed:0.98 green:0.64 blue:0.64 alpha:1.0];
+                    self.statusLabel.text = msg;
+                }
             });
+        }] resume];
+}
+@end
+
+static UIWindow *AVHIActiveWindow(void) {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if ([scene isKindOfClass:UIWindowScene.class]) {
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            for (UIWindow *w in ws.windows) if (w.isKeyWindow) return w;
+            if (ws.windows.firstObject) return ws.windows.firstObject;
         }
-    });
-}
-
-static void (*orig_appDidBecomeActive)(id, SEL, id) = NULL;
-static void hooked_appDidBecomeActive(id self, SEL _cmd, id app) {
-    if (orig_appDidBecomeActive) orig_appDidBecomeActive(self, _cmd, app);
-    if (!gBootScheduled) {
-        gBootScheduled = YES;
-        triggerFastGateCheck(NO);
-    } else if (!gGate) {
-        checkLicense(YES);
     }
+    return UIApplication.sharedApplication.keyWindow;
 }
 
-static void (*orig_appDidEnterBackground)(id, SEL, id) = NULL;
-static void hooked_appDidEnterBackground(id self, SEL _cmd, id app) {
-    stopTick();
-    if (orig_appDidEnterBackground) orig_appDidEnterBackground(self, _cmd, app);
+static void AVHIActivateFeatures(NSDictionary *payload) {
+    // Move your old Yumi Fov feature hooks/menu setup into this block.
+    (void)payload;
 }
 
-static void installRuntimeHooks(void) {
-    Class appCls = objc_getClass("UIApplication");
-    if (!appCls) return;
+static void AVHIPresentLoginIfNeeded(void) {
+    static BOOL presented = NO;
+    if (presented) return;
 
-    SEL activeSel = @selector(applicationDidBecomeActive:);
-    Method activeMethod = class_getInstanceMethod(appCls, activeSel);
-    if (activeMethod) {
-        orig_appDidBecomeActive = (void (*)(id, SEL, id))method_getImplementation(activeMethod);
-        method_setImplementation(activeMethod, (IMP)hooked_appDidBecomeActive);
+    if (AVHIHasValidLocalCache()) {
+        presented = YES;
+        AVHIActivateFeatures(@{@"cached": @YES});
+        return;
     }
 
-    SEL bgSel = @selector(applicationDidEnterBackground:);
-    Method bgMethod = class_getInstanceMethod(appCls, bgSel);
-    if (bgMethod) {
-        orig_appDidEnterBackground = (void (*)(id, SEL, id))method_getImplementation(bgMethod);
-        method_setImplementation(bgMethod, (IMP)hooked_appDidEnterBackground);
-    }
+    UIWindow *win = AVHIActiveWindow();
+    if (!win) return;
+
+    presented = YES;
+    AVHILoginController *vc = [[AVHILoginController alloc] init];
+    vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    vc.onSuccess = ^(NSDictionary *payload) {
+        AVHIActivateFeatures(payload);
+        [vc dismissViewControllerAnimated:YES completion:nil];
+    };
+
+    UIViewController *top = win.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    [top presentViewController:vc animated:YES completion:nil];
 }
 
-__attribute__((constructor))
-static void yumiFovInit(void) {
-    installRuntimeHooks();
-    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
-    [nc addObserverForName:UISceneDidActivateNotification
-                    object:nil
-                     queue:NSOperationQueue.mainQueue
-                usingBlock:^(NSNotification *n) {
-        if (!gBootScheduled) {
-            gBootScheduled = YES;
-            triggerFastGateCheck(NO);
-        } else if (!gGate) {
-            checkLicense(YES);
-        }
+%ctor {
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        AVHIPresentLoginIfNeeded();
     }];
 }
