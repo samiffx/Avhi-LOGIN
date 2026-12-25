@@ -63,8 +63,8 @@ static BOOL AVHIHasValidLocalCache(void) {
     if (!key.length || !exp.length) return NO;
 
     NSISO8601DateFormatter *fmt = [[NSISO8601DateFormatter alloc] init];
-    fmt.formatOptions = NSISO8601DateFormatterWithInternetDateTime |
-                        NSISO8601DateFormatterWithFractionalSeconds;
+    fmt.formatOptions = NSISO8601DateFormatWithInternetDateTime |
+                        NSISO8601DateFormatWithFractionalSeconds;
     NSDate *expDate = [fmt dateFromString:exp];
     if (!expDate) {
         expDate = [[[NSISO8601DateFormatter alloc] init] dateFromString:exp];
@@ -158,7 +158,7 @@ static UIImage *AVHILoadLogoImage(void) {
     self.keyField.tintColor = [UIColor colorWithRed:0.388 green:0.400 blue:0.945 alpha:1.0];
     self.keyField.font = [UIFont monospacedSystemFontOfSize:14 weight:UIFontWeightSemibold];
     self.keyField.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
-    self.keyField.autocorrectionType = UITextAutocapitalizationTypeNo;
+    self.keyField.autocorrectionType = UITextAutocorrectionTypeNo;
     self.keyField.returnKeyType = UIReturnKeyDone;
     self.keyField.delegate = self;
     self.keyField.layer.cornerRadius = 12;
@@ -292,7 +292,7 @@ static UIWindow *AVHIActiveWindow(void) {
             if (ws.windows.firstObject) return ws.windows.firstObject;
         }
     }
-    return UIApplication.sharedApplication.keyWindow;
+    return nil;
 }
 
 static void AVHIActivateFeatures(NSDictionary *payload) {
