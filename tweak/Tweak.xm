@@ -260,24 +260,28 @@ static UIImage *AVHILoadLogoImage(void) {
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
 
+    __weak typeof(self) weakSelf = self;
     [[[NSURLSession sharedSession] dataTaskWithRequest:req
         completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self.spinner stopAnimating];
-                self.verifyButton.enabled = YES;
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+
+                [strongSelf.spinner stopAnimating];
+                strongSelf.verifyButton.enabled = YES;
 
                 NSDictionary *json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
                 if (!error && [json[@"valid"] boolValue]) {
                     [AVHIKeychain set:rawKey forAccount:kAVHIKeyAccount];
                     if ([json[@"expires_at"] isKindOfClass:NSString.class]) [AVHIKeychain set:json[@"expires_at"] forAccount:kAVHIExpAccount];
                     if ([json[@"duration_label"] isKindOfClass:NSString.class]) [AVHIKeychain set:json[@"duration_label"] forAccount:kAVHILabelAccount];
-                    self.statusLabel.textColor = [UIColor colorWithRed:0.43 green:0.91 blue:0.72 alpha:1.0];
-                    self.statusLabel.text = @"AVHI unlocked.";
-                    if (self.onSuccess) self.onSuccess(json ?: @{});
+                    strongSelf.statusLabel.textColor = [UIColor colorWithRed:0.43 green:0.91 blue:0.72 alpha:1.0];
+                    strongSelf.statusLabel.text = @"AVHI unlocked.";
+                    if (strongSelf.onSuccess) strongSelf.onSuccess(json ?: @{});
                 } else {
                     NSString *msg = [json[@"message"] isKindOfClass:NSString.class] ? json[@"message"] : (error.localizedDescription ?: @"Verification failed.");
-                    self.statusLabel.textColor = [UIColor colorWithRed:0.98 green:0.64 blue:0.64 alpha:1.0];
-                    self.statusLabel.text = msg;
+                    strongSelf.statusLabel.textColor = [UIColor colorWithRed:0.98 green:0.64 blue:0.64 alpha:1.0];
+                    strongSelf.statusLabel.text = msg;
                 }
             });
         }] resume];
@@ -317,9 +321,14 @@ static void AVHIPresentLoginIfNeeded(void) {
     AVHILoginController *vc = [[AVHILoginController alloc] init];
     vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
     vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+
+    __weak AVHILoginController *weakVC = vc;
     vc.onSuccess = ^(NSDictionary *payload) {
         AVHIActivateFeatures(payload);
-        [vc dismissViewControllerAnimated:YES completion:nil];
+        __strong AVHILoginController *strongVC = weakVC;
+        if (strongVC) {
+            [strongVC dismissViewControllerAnimated:YES completion:nil];
+        }
     };
 
     UIViewController *top = win.rootViewController;
